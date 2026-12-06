@@ -13,7 +13,7 @@ import signal
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QLockFile, QTimer
+from PyQt6.QtCore import QLockFile, QProcess, QTimer
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
@@ -99,7 +99,7 @@ class TrayApp:
         self.act_replace.triggered.connect(self.replace_image)
         m.addAction(self.act_replace)
 
-        self.act_adjust = QAction("调整位置/大小（解锁）", m)
+        self.act_adjust = QAction("调整位置/大小（解锁后自己拖动）", m)
         self.act_adjust.triggered.connect(self.start_adjust)
         m.addAction(self.act_adjust)
 
@@ -152,7 +152,12 @@ class TrayApp:
         self.set_busy(True, "处理中")
         self._pending_done = done
         self._pending_msg = success_msg
-        self.current = EngineCall(args, self._engine_ok, self._engine_err)
+        try:
+            self.current = EngineCall(args, self._engine_ok, self._engine_err)
+        except Exception as e:  # 引擎子进程创建失败也要给出可见反馈
+            self.set_busy(False)
+            self.tray.showMessage("LogoAnywhere 出错", f"启动操作失败: {e}",
+                                  QSystemTrayIcon.MessageIcon.Critical, 8000)
 
     def _engine_ok(self, result):
         self.set_busy(False)
@@ -179,9 +184,10 @@ class TrayApp:
     def start_adjust(self):
         def done(_):
             self.tray.showMessage(
-                "LogoAnywhere", "桌面已解锁并进入编辑模式：\n拖动标志调整位置和大小，"
-                "完成后回托盘点「锁定桌面标志」。",
-                QSystemTrayIcon.MessageIcon.Information, 10000)
+                "LogoAnywhere", "桌面已解锁并进入编辑模式：\n"
+                "现在请用鼠标直接拖动桌面上的标志到想要的位置（拖角可调大小），"
+                "完成后回托盘点「锁定桌面标志」。注意：本程序不会替你挪动标志。",
+                QSystemTrayIcon.MessageIcon.Information, 15000)
         self._run(["start-adjust"], done=done, success_msg="进入调整模式")
 
     def lock(self):
