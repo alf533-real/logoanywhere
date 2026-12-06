@@ -4,6 +4,14 @@
   <img src="assets/mz-studio-mark-transparent.png" width="180" alt="LogoAnywhere 默认标志">
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img alt="License: PolyForm NC-1.0.0" src="https://img.shields.io/badge/License-PolyForm_NC--1.0.0-8a4bbb"></a>
+  <img alt="Platform: KDE Plasma 6" src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-KDE_Plasma_6-1d99f3">
+  <a href="https://mzlabs.tech"><img alt="出品: MZ Labs" src="https://img.shields.io/badge/%E5%87%BA%E5%93%81-MZ_Labs-2a7fff"></a>
+</p>
+
+**MZ Labs 出品** · 官网 [mzlabs.tech](https://mzlabs.tech)
+
 **KDE Plasma 桌面标志管理器** —— 把任意图片变成桌面上的透明装饰标志：
 随意摆放、任意缩放（自动矢量化，放大永不模糊）、一键锁定防误碰。
 所有入口隐蔽地藏在任务栏托盘角标里，纯装饰、不干扰任何操作。
@@ -119,6 +127,11 @@ assets/          默认标志与图标源
 
 注意：可矢量化插件涉及的 potrace/potracer 为 GPL 组件，由使用者自行
 安装并承担相应义务；本仓库主体不包含 GPL 代码。
+
+## 出品方
+
+**LogoAnywhere** 由 [MZ Labs](https://mzlabs.tech) 开发出品 —— 一间做产品
+与工具的小工作室。更多作品与动态请见官网；商业授权与合作请通过官网联系。
 
 ## 致谢
 
