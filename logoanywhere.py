@@ -98,6 +98,7 @@ class TrayApp:
         self.act_replace = QAction("更换 Logo 图片…", m)
         self.act_replace.triggered.connect(self.replace_image)
         m.addAction(self.act_replace)
+        self.submenus = []
 
         self.act_adjust = QAction("调整位置/大小（解锁后自己拖动）", m)
         self.act_adjust.triggered.connect(self.start_adjust)
@@ -107,11 +108,19 @@ class TrayApp:
         self.act_lock.triggered.connect(self.lock)
         m.addAction(self.act_lock)
 
+        pos_menu = m.addMenu("位置（无需解锁）")
+        for label, mode in (("水平居中", "h"), ("垂直居中", "v"), ("屏幕正中", "both")):
+            act = QAction(label, pos_menu)
+            act.triggered.connect(lambda _=False, md=mode: self.center(md))
+            pos_menu.addAction(act)
+        self.submenus = [pos_menu]
+
         opacity_menu = m.addMenu("透明度")
         for label, val in (("100%", 1.0), ("85%", 0.85), ("70%", 0.7)):
             act = QAction(label, opacity_menu)
             act.triggered.connect(lambda _=False, v=val: self.set_opacity(v))
             opacity_menu.addAction(act)
+        self.submenus.append(opacity_menu)
 
         self.act_reset = QAction("恢复默认标志（MZ 星轨）", m)
         self.act_reset.triggered.connect(self.reset_image)
@@ -140,6 +149,8 @@ class TrayApp:
         self.busy = busy
         for a in self.actions:
             a.setEnabled(not busy)
+        for sm in self.submenus:
+            sm.setEnabled(not busy)
         self.tray.setToolTip("LogoAnywhere 桌面标志" + (f"（{hint}）" if hint else ""))
 
     # ---------- 动作 ----------
@@ -198,6 +209,10 @@ class TrayApp:
 
     def reset_image(self):
         self._run(["reset-image"], success_msg="已恢复默认标志")
+
+    def center(self, mode):
+        labels = {"h": "已水平居中", "v": "已垂直居中", "both": "已放置到屏幕正中"}
+        self._run(["center-logo", mode], success_msg=labels.get(mode, "已居中"))
 
     def repair_widget(self):
         self._run(["install-widget"], success_msg="桌面部件已修复")

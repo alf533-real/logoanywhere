@@ -410,6 +410,154 @@ def _flat_enough(img):
     return near.mean() >= 0.85
 
 
+def shell_down():
+    """停止 plasmashell（桌面与面板消失，已开窗口不受影响）。"""
+    run(["/usr/bin/systemctl", "--user", "stop", PLASMA_SVC], timeout=60)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if run(["/usr/bin/pgrep", "-x", "plasmashell"], timeout=10).returncode != 0:
+            return
+        time.sleep(0.3)
+    raise EngineError("plasmashell 15 秒内未能停止")
+
+
+def shell_up():
+    """启动 plasmashell（含 systemd 启动限制自愈与重启间隔）。"""
+    global _last_restart_ts
+    gap = time.time() - _last_restart_ts
+    if gap < 8:
+        time.sleep(8 - gap)
+    run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+    try:
+        wait_shell(timeout=15)
+    except EngineError:
+        log("[engine] 疑似触发 systemd 启动频率限制，reset-failed 后重新拉起…")
+        run(["/usr/bin/systemctl", "--user", "reset-failed", PLASMA_SVC], timeout=20)
+        run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+        wait_shell(timeout=60)
+    _last_restart_ts = time.time()
+
+
+def op_center_logo(mode):
+    """把标志部件在所在屏幕上居中。mode: h=水平 / v=垂直 / both=正中。
+
+    直接改 appletsrc 的 ItemGeometries（shell 停止期间写入，启动时生效），
+    不走部件 scripting，因此**无需解除 Kiosk 锁定、无需编辑模式**，
+    只需一次 shell 停启（桌面黑数秒）。
+    """
+    if mode not in ("h", "v", "both"):
+        raise EngineError("mode 必须是 h/v/both")
+    cfg = Path.home() / ".config" / "plasma-org.kde.plasma.desktop-appletsrc"
+    if not cfg.exists():
+        raise EngineError("未找到桌面配置文件")
+    lines = cfg.read_text(encoding="utf-8").splitlines()
+
+    # 1. 收集标志部件: {容器头: [applet编号]}
+    cur_header = ""
+    logo_applets = {}  # "Containments][2][Applets" -> {"79"}
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_header = s[1:-1]
+            continue
+        if s == "plugin=" + WIDGET_TYPE and cur_header:
+            base = cur_header.rsplit("][Applets][", 1)
+            if len(base) == 2 and base[0].startswith("Containments]"):
+                cont = base[0]
+                aid = base[1]
+                logo_applets.setdefault(cont, set()).add(aid)
+    if not logo_applets:
+        raise EngineError("没有找到标志部件")
+
+    # 2. 找到容器内含我们部件的几何行并解析
+    results = []  # (行号, 键名, 屏宽, 屏高, [segment索引], segments)
+    cur_header = ""
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_header = s[1:-1]
+            continue
+        if not (s.startswith("ItemGeometries") and "=" in s):
+            continue
+        cont = None
+        for cont_hdr in logo_applets:
+            if cur_header == cont_hdr or cur_header.startswith(cont_hdr + "]["):
+                cont = cont_hdr
+                break
+        if cont is None:
+            continue
+        key, _, body = s.partition("=")
+        segs = [t for t in body.split(";") if t]
+        ours = [i for i, t in enumerate(segs)
+                if t.split(":", 1)[0].replace("Applet-", "")
+                in logo_applets[cont]]
+        if not ours:
+            continue
+        m = None
+        if key.startswith("ItemGeometries-"):
+            try:
+                mw, mh = key[len("ItemGeometries-"):].split("x")
+                m = (int(mw), int(mh))
+            except ValueError:
+                m = None
+        results.append((idx, key, m, ours, segs, cont))
+
+    if not results:
+        raise EngineError("未找到标志部件的几何记录")
+
+    # 3. 从带分辨率键的行计算每个部件的居中坐标
+    res_rows = [r for r in results if r[2] is not None]
+    if not res_rows:
+        raise EngineError("无法从配置确定屏幕分辨率（缺 ItemGeometries-宽x高 键）")
+    new_coords = {}  # (cont, applet_id) -> (nx, ny)
+    for idx, key, m, ours, segs, cont in res_rows:
+        sw, sh = m
+        for i in ours:
+            parts = segs[i].split(":")
+            coords = parts[1].split(",")
+            if len(coords) < 4:
+                continue
+            x, y, w, h = (float(v) for v in coords[:4])
+            aid = parts[0].replace("Applet-", "")
+            if mode in ("both", "h"):
+                x = (sw - w) / 2
+            if mode in ("both", "v"):
+                y = (sh - h) / 2
+            new_coords[(cont, aid)] = (x, y, w, h)
+            log(f"[engine] 居中: 屏幕 {sw}x{sh} -> x={x:.0f} y={y:.0f} (w={w:.0f} h={h:.0f})")
+    if not new_coords:
+        raise EngineError("未能计算居中坐标")
+
+    # 4. 把新坐标写回所有几何行（分辨率行与 Horizontal 行都要同步）
+    changed = 0
+    for idx, key, m, ours, segs, cont in results:
+        new_segs = list(segs)
+        touched = False
+        for i, t in enumerate(segs):
+            parts = t.split(":")
+            aid = parts[0].replace("Applet-", "")
+            if (cont, aid) in new_coords:
+                nx, ny, w, h = new_coords[(cont, aid)]
+                coords = parts[1].split(",")
+                if len(coords) >= 4:
+                    coords[0], coords[1] = f"{nx:.2f}", f"{ny:.2f}"
+                    new_segs[i] = parts[0] + ":" + ",".join(coords)
+                    touched = True
+        if touched:
+            lines[idx] = key + "=" + ";".join(new_segs) + (";" if segs else "")
+            changed += 1
+
+    # 5. 停 shell → 落盘 → 起 shell（Kiosk 状态全程不动）
+    locked_before = immutable_state()
+    shell_down()
+    try:
+        cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    finally:
+        shell_up()
+    return {"mode": mode, "changed": changed, "locked": immutable_state(),
+            "locked_before": locked_before}
+
+
 # ---------- 高层操作 ----------
 
 def op_apply_image(src, opacity=None):
@@ -536,6 +684,8 @@ def main():
             out(ok=True, **op_set_opacity(float(ns.args[0])))
         elif ns.command == "reset-image":
             out(ok=True, **op_reset_image())
+        elif ns.command == "center-logo":
+            out(ok=True, **op_center_logo(ns.args[0] if ns.args else "both"))
         elif ns.command == "start-adjust":
             out(ok=True, **op_start_adjust())
         elif ns.command == "lock":
