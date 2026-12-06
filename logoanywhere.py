@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "engine.py"
-VENV_PY = Path.home() / "ops/scripts/desktop-logo/.venv/bin/python"
+VENV_PY = HERE / ".venv" / "bin" / "python"
 TRAY_ICON = HERE / "assets" / "mz-studio-mark-transparent.png"
 AUTOSTART = Path.home() / ".config" / "autostart" / "logoanywhere.desktop"
 GUARD_KB = 1_500_000

@@ -1,24 +1,35 @@
 #!/usr/bin/env bash
-# LogoAnywhere 一键安装：依赖校验 → 图标 → 应用菜单 → 可选开机自启
-# 用法: ./install.sh [--autostart]
+# LogoAnywhere 一键安装：创建 venv → 依赖 → 图标 → 应用菜单 → 可选开机自启
+# 用法: ./install.sh [--autostart] [--vectorize]
+#   --vectorize  同时安装矢量化插件依赖 potracer（GPL 组件，自愿安装，
+#                还需将 vectorize-logo.py 放入插件目录，见 README）
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ENGINE_OPS="$HOME/ops/scripts/desktop-logo"
-VENV_PY="$ENGINE_OPS/.venv/bin/python"
+VENV_PY="$HERE/.venv/bin/python"
 SIZES="16 24 32 48 64 128 256 512"
+WANT_VECTORIZE=0
+[ "${1:-}" = "--vectorize" ] && WANT_VECTORIZE=1
+[ "${2:-}" = "--vectorize" ] && WANT_VECTORIZE=1
 
-echo "==> 依赖校验"
+echo "==> 依赖校验（系统级）"
 fail=0
 command -v python3 >/dev/null || { echo "缺少 python3"; fail=1; }
-command -v qdbus6 >/dev/null || { echo "缺少 qdbus6"; fail=1; }
+command -v qdbus6 >/dev/null || { echo "缺少 qdbus6（KDE Plasma 自带）"; fail=1; }
 python3 -c "import PyQt6" 2>/dev/null || { echo "缺少系统包 python3-pyqt6（sudo apt install python3-pyqt6）"; fail=1; }
-[ -x "$VENV_PY" ] || { echo "缺少图像引擎 venv: $VENV_PY"; fail=1; }
-[ -f "$ENGINE_OPS/make-transparent.py" ] || { echo "缺少流水线脚本 $ENGINE_OPS"; fail=1; }
-[ "$fail" = "1" ] && exit 1
-"$VENV_PY" -c "import PIL, numpy" 2>/dev/null || { echo "venv 缺少 Pillow/numpy: $VENV_PY -m pip install pillow numpy potracer"; fail=1; }
 [ "$fail" = "1" ] && exit 1
 echo "    全部就绪"
+
+echo "==> 创建项目 venv 并安装 Python 依赖"
+if [ ! -x "$VENV_PY" ]; then
+    python3 -m venv "$HERE/.venv"
+fi
+"$VENV_PY" -m pip install --quiet --upgrade pip
+"$VENV_PY" -m pip install --quiet pillow numpy
+if [ "$WANT_VECTORIZE" = "1" ]; then
+    "$VENV_PY" -m pip install --quiet potracer
+    echo "    已安装 potracer（GPL 可选组件）"
+fi
 
 echo "==> 安装托盘/应用图标（hicolor 全尺寸）"
 ICON_SRC="$HERE/assets/mz-studio-mark-transparent.png"
@@ -32,11 +43,12 @@ mkdir -p "$svg_dir"
 cp "$HERE/assets/mz-studio-mark.svg" "$svg_dir/logoanywhere.svg" 2>/dev/null || true
 
 echo "==> 安装应用菜单入口"
+mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/logoanywhere.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=LogoAnywhere 桌面标志
-Comment=桌面标志管理器：换图 / 调位置 / 锁定
+Comment=Desktop logo manager: transparent wallpaper decoration with lock
 Exec=/usr/bin/python3 $HERE/logoanywhere.py
 Icon=logoanywhere
 Terminal=false
@@ -45,7 +57,7 @@ StartupWMClass=LogoAnywhere
 X-KDE-StartupNotify=false
 EOF
 
-if [ "${1:-}" = "--autostart" ]; then
+if [ "${1:-}" = "--autostart" ] || [ "${2:-}" = "--autostart" ]; then
     echo "==> 启用开机自启"
     mkdir -p "$HOME/.config/autostart"
     cat > "$HOME/.config/autostart/logoanywhere.desktop" <<EOF

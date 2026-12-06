@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "MZ Labs studio logo: transparent decorative widget that can be locked on the desktop",
+        "Description[zh_CN]": "MZ Labs 工作室标志：透明底纯装饰部件，可锁定在桌面",
+        "EnabledByDefault": false,
+        "Icon": "image-x-generic",
+        "Id": "org.mzlabs.desktoplogo",
+        "License": "MIT",
+        "Name": "MZ Labs Desktop Logo",
+        "Name[zh_CN]": "MZ Labs 桌面标志",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

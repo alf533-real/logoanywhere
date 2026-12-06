@@ -1,60 +1,107 @@
-# LogoAnywhere — 桌面标志管理器
+# LogoAnywhere
 
-在 KDE Plasma 桌面上放置一块**任意位置、任意大小、永不模糊**的工作室标志，
-并把「换图 / 调位置 / 锁定」藏进任务栏托盘角标里。面向正常用户设计：
-所有处理自动完成，不需要懂命令行。
+<p align="center">
+  <img src="assets/mz-studio-mark-transparent.png" width="180" alt="LogoAnywhere 默认标志">
+</p>
+
+**KDE Plasma 桌面标志管理器** —— 把任意图片变成桌面上的透明装饰标志：
+随意摆放、任意缩放（自动矢量化，放大永不模糊）、一键锁定防误碰。
+所有入口隐蔽地藏在任务栏托盘角标里，纯装饰、不干扰任何操作。
+
+> 🌐 面向 KDE Plasma 6（Linux / Wayland）。macOS / Windows 版本在规划中。
+
+---
 
 ## 功能
 
 | 托盘菜单 | 作用 |
 | --- | --- |
-| 更换 Logo 图片… | 选一张图 → 自动去纯色底 → 扁平图形自动矢量化（放大永不糊）→ 实时换上桌面 |
-| 调整位置/大小（解锁） | 自动解锁并进入编辑模式，拖动标志调好 |
+| 更换 Logo 图片… | 选一张图 → 自动去纯色底 → 扁平图形自动矢量化 → 实时换上桌面 |
+| 调整位置/大小（解锁后自己拖动） | 解锁桌面并进入编辑模式，用鼠标拖动标志 |
 | 锁定桌面标志 | 焊死：编辑模式入口消失，误拖误删不可能发生 |
+| 位置（无需解锁） | 水平居中 / 垂直居中 / 屏幕正中，一键精确对齐 |
 | 透明度 | 100% / 85% / 70% 实时调节 |
-| 恢复默认标志 | 换回自带 MZ 星轨矢量标志 |
-| 开机自启 | 开关机自动常驻托盘 |
+| 恢复默认标志 | 换回自带默认标志 |
+| 开机自启 | 开机自动常驻托盘 |
 | 修复/安装桌面部件 | 换机或误删后一键重建标志部件 |
 
-锁定使用 KDE 官方 Kiosk 机制（`unlockedDesktop=false`），换图等写操作
-由应用自动「临时解锁 → 操作 → 回锁」，桌面会闪黑两次属正常现象。
-
-## 安装 / 运行
+## 安装
 
 ```bash
-cd ~/dev/logoanywhere
-./install.sh            # 一键安装（图标、应用菜单、依赖校验）
-python3 logoanywhere.py # 启动（或从应用菜单点 LogoAnywhere）
-./install.sh --autostart  # 顺便启用开机自启（也可在托盘菜单里勾选）
+git clone https://github.com/alf533-real/logoanywhere.git
+cd logoanywhere
+./install.sh             # 自动创建 .venv、装依赖、装图标和应用菜单
+python3 logoanywhere.py  # 启动（或从应用菜单点 LogoAnywhere）
 ```
 
-依赖：系统包 `python3-pyqt6`（已装）、`qdbus6`；图像引擎沿用
-`~/ops/scripts/desktop-logo/.venv`（Pillow / numpy / potracer）。
+系统依赖：KDE Plasma 6 桌面、`python3-pyqt6`、`qdbus6`（Plasma 自带）。
+
+## 使用方式
+
+1. 启动后任务栏托盘出现紫色标志角标（Plasma 默认把新图标收在托盘隐藏区，
+   点小箭头可见；想常驻显示可在「配置系统托盘 → 条目」中改为总是显示）。
+2. 「更换 Logo 图片」：白色/纯色底自动去除（色彩分离算法，边缘无白晕）；
+   扁平双色图形自动矢量化为 SVG，**放大任意倍边缘锋利**。
+3. 「锁定桌面标志」使用 KDE 官方 Kiosk 机制（`unlockedDesktop=false`），
+   锁定后编辑模式入口消失，防误碰；锁定态下的换图/居中/透明度操作由
+   应用自动「临时解锁 → 操作 → 回锁」，桌面会闪黑两次属正常现象。
+
+## 可选：矢量化插件
+
+出于许可证兼容性，矢量化（位图 → SVG）**不随本仓库分发**：其依赖
+`potracer`/potrace 为 GPL 协议，与本仓库的 PolyForm Noncommercial 不兼容。
+
+- 不装插件：一切功能可用，大图输出高清透明 PNG（已足够日常使用）。
+- 想要自动矢量化：自行安装 GPL 组件并放置插件（自担许可证义务）：
+
+```bash
+./install.sh --vectorize                 # 安装 potracer 到 venv
+mkdir -p ~/.local/share/logoanywhere/plugins
+# 将一份基于 potracer 的 vectorize-logo.py 放入上述插件目录
+```
+
+插件缺失时应用自动回退 PNG 并给出提示，不影响其他功能。
 
 ## 架构
 
 ```
 logoanywhere.py  托盘 GUI（系统 python + PyQt6，QProcess 异步调引擎）
-engine.py        引擎 CLI（ops venv python 运行）：智能换图 / 锁定管理 / 部件控制
-                 └─ 子进程复用 ops/scripts/desktop-logo 流水线
-                    make-transparent.py（unmix 去底）
-                    vectorize-logo.py（potrace 矢量化）
-assets/          托盘图标与默认标志
+engine.py        引擎 CLI（项目 .venv 运行）：智能换图 / Kiosk 锁定管理 /
+                 几何居中（停 shell 直改 appletsrc，无需解锁）/ 部件控制
+engine/          去底流水线（make-transparent.py，色彩分离算法）
+plasmoid/        自定义 Plasma 部件包（org.mzlabs.desktoplogo，纯图片显示）
+assets/          默认标志与图标源
 ```
 
-数据落点：处理结果缓存于 `~/data/media/branding/logoanywhere/`（按源文件
-哈希命名，重复选择同一张图秒生效）。
+设计要点（踩坑换来的）：
 
-## 安全机制（历史事故防复发）
-
-- 引擎所有子进程带 `ulimit -v 1.5GB` 内存上限 + 240 秒超时，最坏只废子进程。
-- Kiosk 锁定态下 Plasma 拒绝一切部件写入——引擎自动走
+- **锁定态写保护**：Kiosk 锁定下 Plasma 拒绝一切部件读写；引擎自动走
   「临时解锁 → 写入 → 回锁」，绝不绕过或破坏锁定。
-- 部件包同步后必须清 `~/.cache/plasmashell/qmlcache` 再重启 shell
-  （由 `install-widget` 流程处理），否则会加载旧 QML。
+- **居中不走 scripting**：停 shell 期间直改 `appletsrc` 的 `ItemGeometries`
+  （分辨率行与 Horizontal 行同步），因此无需解除锁定。
+- **子进程双保险**：引擎调用一律带 `ulimit -v 1.5GB` + 超时；plasmashell
+  重启带 8 秒间隔与 systemd `start-limit` 自愈。
+- **QML 缓存**：部件包同步后清理 `~/.cache/plasmashell/qmlcache` 再重启，
+  避免加载旧编译件。
 
-## 解锁桌面（手动）
+## 许可证
 
-托盘菜单「调整位置/大小」即自动解锁；或终端运行
-`~/ops/scripts/desktop-logo/unlock-desktop.sh`。
-锁定回 `lock-desktop.sh` 或托盘菜单「锁定桌面标志」。
+[PolyForm Noncommercial 1.0.0](LICENSE) —— 源码公开，**允许个人与非商业
+使用、修改、分享，禁止商业用途**（需要商业授权请联系作者）。
+
+注意：可矢量化插件涉及的 potrace/potracer 为 GPL 组件，由使用者自行
+安装并承担相应义务；本仓库主体不包含 GPL 代码。
+
+## 致谢
+
+- [KDE Plasma](https://kde.org) 与 Qt/PyQt6
+- [PolyForm](https://polyformproject.org) 许可证体系
+
+---
+
+English (brief): **LogoAnywhere** is a KDE Plasma 6 tray app that puts a
+transparent logo watermark on your desktop — any image, auto background
+removal, optional auto-vectorization, one-click anti-tamper lock.
+Source-available under the PolyForm Noncommercial License 1.0.0
+(non-commercial use only; commercial licensing on request).
+See the sections above for install and architecture details.

@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """LogoAnywhere 引擎层。
 
-由 GUI（PyQt6，系统 python）以 ops 层 venv python 调用（需要 PIL/numpy）。
-stdout 只输出单行 JSON 结果；所有过程日志走 stderr。
+由 GUI（PyQt6，系统 python）以项目 venv python 调用（需要 PIL/numpy；
+矢量化插件另需 potracer）。stdout 只输出单行 JSON 结果；所有过程日志走 stderr。
 
 关键机制:
 - 所有 plasmashell 写操作（换图/透明度）在 Kiosk 锁定态下自动
   「临时解锁 → 写入 → 回锁」（锁定态实测 evaluateScript 写配置被拒）。
-- 换图智能处理：去底（unmix）→ 扁平双色检测 → 自动矢量化 SVG，失败回退 PNG。
+- 换图智能处理：去底（unmix）→ 扁平双色检测 → 自动矢量化 SVG（可选插件），
+  未装插件或失败时回退高清透明 PNG。
 - 子进程一律带内存上限与超时（历史内存事故防复发）。
 
-用法: venv/bin/python engine.py <命令> [参数]
+矢量化插件（可选，不随仓库分发——其依赖 potracer 为 GPL，与本仓库
+PolyForm NC 协议不兼容，故作为独立组件由使用者自行安装）:
+  ~/.local/share/logoanywhere/plugins/vectorize-logo.py
+
+用法: .venv/bin/python engine.py <命令> [参数]
 命令: process-image SRC ｜ apply-image SRC ｜ set-opacity V ｜ start-adjust ｜
-      lock ｜ unlock ｜ status ｜ install-widget [--image SRC] [--screen N]
+      lock ｜ unlock ｜ status ｜ install-widget [--image SRC] [--screen N] ｜
+      center-logo h|v|both
 """
 import argparse
 import hashlib
@@ -25,14 +31,13 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
-ENGINE_OPS = HOME / "ops" / "scripts" / "desktop-logo"
-VENV_PY = ENGINE_OPS / ".venv" / "bin" / "python"
-LOCK_SH = ENGINE_OPS / "lock-desktop.sh"
-UNLOCK_SH = ENGINE_OPS / "unlock-desktop.sh"
-DEPLOY_SH = ENGINE_OPS / "deploy-desktop-logo.sh"
-PKG_SRC = ENGINE_OPS / "org.mzlabs.desktoplogo"
+HERE = Path(__file__).resolve().parent
+ENGINE_DIR = HERE / "engine"            # 自带流水线脚本（去底等，纯 Pillow）
+PLASMOID_SRC = HERE / "plasmoid" / "org.mzlabs.desktoplogo"
+PLUGIN_DIR = HOME / ".local" / "share" / "logoanywhere" / "plugins"
+VECTORIZE_PLUGIN = PLUGIN_DIR / "vectorize-logo.py"
 PKG_DST = HOME / ".local" / "share" / "plasma" / "plasmoids" / "org.mzlabs.desktoplogo"
-CACHE_DIR = HOME / "data" / "media" / "branding" / "logoanywhere"
+CACHE_DIR = HOME / ".local" / "share" / "logoanywhere" / "cache"
 QDBUS = "/usr/bin/qdbus6"
 PLASMA_SVC = "plasma-plasmashell.service"
 WIDGET_TYPE = "org.mzlabs.desktoplogo"
@@ -167,9 +172,8 @@ def kiosk_set(enable):
 
 # ---------- 部件配置 ----------
 
-def load_module(hyphen_name, module_id):
-    spec = importlib.util.spec_from_file_location(
-        module_id, ENGINE_OPS / hyphen_name)
+def load_module(path, module_id):
+    spec = importlib.util.spec_from_file_location(module_id, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -312,7 +316,7 @@ def border_bg_uniform(img):
 def process_image(src_str):
     """智能处理：去底 → 扁平检测 → 矢量化；返回最终图片路径与说明。"""
     if not _load_pil():
-        raise EngineError("ops venv 缺少 Pillow: " + str(VENV_PY))
+        raise EngineError("当前 venv 缺少 Pillow（运行 install.sh 自动创建 .venv）")
     from PIL import Image
 
     src = Path(src_str).resolve()
@@ -339,7 +343,7 @@ def process_image(src_str):
             base = img
             base_note = "背景较复杂（非纯色底），已按原图放置、未去底"
         else:
-            mt = load_module("make-transparent.py", "la_mt")
+            mt = load_module(ENGINE_DIR / "make-transparent.py", "la_mt")
             t0, t1 = 40, 40 + 80
             base = mt.remove_unmix(img.copy(), bg, t0, t1)
             base_note = f"已去除纯色底 RGB{bg}"
@@ -348,7 +352,11 @@ def process_image(src_str):
 
     try:
         if _flat_enough(base):
-            vz = load_module("vectorize-logo.py", "la_vz")
+            if not VECTORIZE_PLUGIN.exists():
+                return str(png_out), "png", "；".join(
+                    [base_note] + note_parts +
+                    ["未安装矢量化插件，已用高清透明 PNG（插件安装见 README）"])
+            vz = load_module(VECTORIZE_PLUGIN, "la_vz")
             dark, light = vz.classify_colors(base)
             flip = vz.detect_y_flip()
             mdark, mlight = vz.build_masks(base, dark, light)
@@ -631,9 +639,10 @@ def op_status():
 
 
 def op_install_widget(image=None, screen=0):
-    if not PKG_DST.exists() or PKG_SRC.resolve() != PKG_DST.resolve():
-        shutil.rmtree(PKG_DST, ignore_errors=True)
-        shutil.copytree(PKG_SRC, PKG_DST)
+    shutil.rmtree(PKG_DST, ignore_errors=True)
+    shutil.copytree(PLASMOID_SRC, PKG_DST)
+    # 包内容可能变化，清 QML 磁盘缓存避免加载旧编译件（历史踩坑）
+    shutil.rmtree(HOME / ".cache" / "plasmashell" / "qmlcache", ignore_errors=True)
     run(["/usr/bin/kbuildsycoca6", "--noincremental"], timeout=60)
     # 部件创建被 Kiosk 锁定拦截，需临时解锁后操作
     was_locked = immutable_state()
