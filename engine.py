@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""LogoAnywhere 引擎层。
+
+由 GUI（PyQt6，系统 python）以 ops 层 venv python 调用（需要 PIL/numpy）。
+stdout 只输出单行 JSON 结果；所有过程日志走 stderr。
+
+关键机制:
+- 所有 plasmashell 写操作（换图/透明度）在 Kiosk 锁定态下自动
+  「临时解锁 → 写入 → 回锁」（锁定态实测 evaluateScript 写配置被拒）。
+- 换图智能处理：去底（unmix）→ 扁平双色检测 → 自动矢量化 SVG，失败回退 PNG。
+- 子进程一律带内存上限与超时（历史内存事故防复发）。
+
+用法: venv/bin/python engine.py <命令> [参数]
+命令: process-image SRC ｜ apply-image SRC ｜ set-opacity V ｜ start-adjust ｜
+      lock ｜ unlock ｜ status ｜ install-widget [--image SRC] [--screen N]
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+ENGINE_OPS = HOME / "ops" / "scripts" / "desktop-logo"
+VENV_PY = ENGINE_OPS / ".venv" / "bin" / "python"
+LOCK_SH = ENGINE_OPS / "lock-desktop.sh"
+UNLOCK_SH = ENGINE_OPS / "unlock-desktop.sh"
+DEPLOY_SH = ENGINE_OPS / "deploy-desktop-logo.sh"
+PKG_SRC = ENGINE_OPS / "org.mzlabs.desktoplogo"
+PKG_DST = HOME / ".local" / "share" / "plasma" / "plasmoids" / "org.mzlabs.desktoplogo"
+CACHE_DIR = HOME / "data" / "media" / "branding" / "logoanywhere"
+QDBUS = "/usr/bin/qdbus6"
+PLASMA_SVC = "plasma-plasmashell.service"
+WIDGET_TYPE = "org.mzlabs.desktoplogo"
+GUARD_KB = 1_500_000
+RESTART_SETTLE = 3.0
+
+sys.stderr.write("[engine] python=" + sys.executable + "\n")
+
+
+class EngineError(Exception):
+    pass
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def out(**d):
+    print(json.dumps(d, ensure_ascii=False), flush=True)
+
+
+def run(args, timeout=90, guarded=False):
+    """运行命令并捕获输出；guarded=True 时套 ulimit 内存上限。"""
+    if guarded:
+        args = ["bash", "-c", f'ulimit -v {GUARD_KB}; exec "$0" "$@"', *args]
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise EngineError(f"命令超时({timeout}s): {args[0]}")
+    return p
+
+
+def qdbus_args(script):
+    return [QDBUS, "org.kde.plasmashell", "/PlasmaShell", "evaluateScript", script]
+
+
+def eval_script(js, timeout=90):
+    p = run(qdbus_args(js), timeout=timeout)
+    if p.returncode != 0:
+        raise EngineError("脚本执行失败: " + (p.stderr.strip() or p.stdout.strip()))
+    return p.stdout.strip()
+
+
+def immutable_state():
+    p = run([QDBUS, "org.kde.plasmashell", "/PlasmaShell",
+             "org.kde.PlasmaShell.immutable"], timeout=20)
+    return p.stdout.strip() == "true"
+
+
+def wait_shell(timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        p = run([QDBUS, "org.kde.plasmashell", "/PlasmaShell",
+                 "org.kde.PlasmaShell.immutable"], timeout=15)
+        if p.returncode == 0:
+            time.sleep(RESTART_SETTLE)
+            return
+        time.sleep(0.5)
+    raise EngineError("plasmashell 60 秒内未恢复响应")
+
+
+_last_restart_ts = 0.0
+
+
+def restart_shell():
+    """重启 plasmashell。含 systemd 启动频率限制自愈：
+    连续快速重启会触发 start-limit-hit（服务被拒启、桌面黑屏），
+    因此两次重启至少间隔 8 秒，超时则 reset-failed 后重新拉起。"""
+    global _last_restart_ts
+    gap = time.time() - _last_restart_ts
+    if gap < 8:
+        time.sleep(8 - gap)
+    log("[engine] 重启 plasmashell…")
+    run(["/usr/bin/systemctl", "--user", "restart", PLASMA_SVC], timeout=60)
+    try:
+        wait_shell(timeout=15)
+    except EngineError:
+        log("[engine] 疑似触发 systemd 启动频率限制，reset-failed 后重新拉起…")
+        run(["/usr/bin/systemctl", "--user", "reset-failed", PLASMA_SVC], timeout=20)
+        run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+        wait_shell(timeout=60)
+    _last_restart_ts = time.time()
+
+
+def kdeglobals_set_kiosk(enable):
+    """写/删 kdeglobals 的 Kiosk 锁定键（与 ops 层 lock/unlock 脚本同一逻辑）。"""
+    p = Path.home() / ".config" / "kdeglobals"
+    SEC = "[KDE Action Restrictions][$i]"
+    KEY = "plasma/plasmashell/unlockedDesktop=false"
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    lines = text.splitlines()
+    out_lines, i, changed = [], 0, False
+    while i < len(lines):
+        if lines[i].strip() == SEC:
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith("["):
+                j += 1
+            body = lines[i + 1:j]
+            if enable:
+                for k, l in enumerate(body):
+                    if l.startswith("plasma/plasmashell/unlockedDesktop="):
+                        body[k] = KEY
+                if not any(l.startswith("plasma/plasmashell/unlockedDesktop=") for l in body):
+                    body.append(KEY)
+                out_lines.append(SEC)
+                out_lines.extend(body)
+            # disable: 整段丢弃
+            changed = True
+            i = j
+            continue
+        out_lines.append(lines[i])
+        i += 1
+    if enable and not changed:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.extend([SEC, KEY])
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+
+
+def kiosk_set(enable):
+    """设置 Kiosk 锁定并重启 shell 验证。返回实际状态。"""
+    kdeglobals_set_kiosk(enable)
+    restart_shell()
+    locked = immutable_state()
+    if locked != enable:
+        raise EngineError(f"锁定状态未按预期生效(期望 {enable} 实际 {locked})")
+    return locked
+
+
+# ---------- 部件配置 ----------
+
+def load_module(hyphen_name, module_id):
+    spec = importlib.util.spec_from_file_location(
+        module_id, ENGINE_OPS / hyphen_name)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_WIDGET_ENUM_JS = (
+    "var ds = desktops(); var found = [];"
+    "for (var i = 0; i < ds.length; i++) {"
+    "  var ws = ds[i].widgets();"
+    "  for (var j = 0; j < ws.length; j++) {"
+    f"    if (ws[j].type === '{WIDGET_TYPE}') {{"
+    "      found.push({scr: i, w: ws[j]});"
+    "    }"
+    "  }"
+    "}"
+)
+
+
+def widget_count():
+    js = _WIDGET_ENUM_JS + " print('count=' + found.length);"
+    s = eval_script(js)
+    for tok in s.split():
+        if tok.startswith("count="):
+            return int(tok[6:])
+    raise EngineError("无法解析部件计数输出: " + s)
+
+
+def widget_info_from_file():
+    """锁定态下的降级读取：直接从 appletsrc 统计标志部件与图片路径。"""
+    cfg = Path.home() / ".config" / "plasma-org.kde.plasma.desktop-appletsrc"
+    if not cfg.exists():
+        return 0, ""
+    count = 0
+    image = ""
+    cur_header = ""
+    logo_prefix = None
+    for line in cfg.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_header = s[1:-1]
+            continue
+        if s == "plugin=" + WIDGET_TYPE:
+            count += 1
+            logo_prefix = cur_header  # 如 Containments][2][Applets][79
+        elif (s.startswith("image=") and logo_prefix and cur_header
+              and cur_header.startswith(logo_prefix) and s.count("=") == 1):
+            image = s.split("=", 1)[1]
+    return count, image
+
+
+def widget_config_write(key, value, numeric=False):
+    """向所有标志部件写配置。调用方须保证当前处于解锁态。"""
+    val_js = str(value) if numeric else '"' + str(value) + '"'
+    js = _WIDGET_ENUM_JS + (
+        "var n = 0;"
+        "for (var k = 0; k < found.length; k++) {"
+        "  found[k].w.currentConfigGroup = ['General'];"
+        f"  found[k].w.writeConfig('{key}', {val_js});"
+        "  n++;"
+        "}"
+        "print('written=' + n);"
+    )
+    s = eval_script(js)
+    for tok in s.split():
+        if tok.startswith("written="):
+            n = int(tok[8:])
+            if n == 0:
+                raise EngineError("桌面上没有找到标志部件（可尝试托盘菜单「修复桌面部件」）")
+            return n
+    raise EngineError("无法解析写入结果: " + s)
+
+
+def widget_config_read(key):
+    js = _WIDGET_ENUM_JS + (
+        "if (found.length === 0) { print('NONE'); }"
+        "else {"
+        "  found[0].w.currentConfigGroup = ['General'];"
+        "  print(found[0].w.readConfig('" + key + "'));"
+        "}"
+    )
+    return eval_script(js)
+
+
+def if_locked_temp_unlock():
+    """锁定态则临时解锁（重启一次）。返回是否发生过解锁。"""
+    if immutable_state():
+        log("[engine] 当前锁定，临时解锁…")
+        kiosk_set(False)
+        return True
+    return False
+
+
+# ---------- 图像智能处理 ----------
+
+def _load_pil():
+    try:
+        from PIL import Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def sha12(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def border_bg_uniform(img):
+    """边框带主色占比：>=0.6 视为纯色底可去底。"""
+    w, h = img.size
+    if img.mode != "RGBA":
+        return True, (255, 255, 255)
+    a = img.split()[3]
+    bbox = a.getbbox()
+    if not bbox:
+        return False, None
+    x0, y0, x1, y1 = bbox
+    inset = max(2, int(min(x1 - x0, y1 - y0) * 0.02))
+    step = max(1, min(x1 - x0, y1 - y0) // 40)
+    pts = []
+    for x in range(x0, x1, step):
+        pts += [(x, y0 + inset), (x, y1 - inset)]
+    for y in range(y0, y1, step):
+        pts += [(x0 + inset, y), (x1 - inset, y)]
+    px = img.load()
+    samples = [px[p][:3] for p in pts if px[p][3] > 128]
+    if len(samples) < 10:
+        return True, (255, 255, 255)
+    counts = {}
+    for c in samples:
+        counts[c] = counts.get(c, 0) + 1
+    dom = max(counts, key=counts.get)
+    share = counts[dom] / len(samples)
+    return share >= 0.6, dom
+
+
+def process_image(src_str):
+    """智能处理：去底 → 扁平检测 → 矢量化；返回最终图片路径与说明。"""
+    if not _load_pil():
+        raise EngineError("ops venv 缺少 Pillow: " + str(VENV_PY))
+    from PIL import Image
+
+    src = Path(src_str).resolve()
+    if not src.exists():
+        raise EngineError("找不到图片: " + str(src))
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    key = sha12(src)
+    svg_out = CACHE_DIR / f"logo-{key}.svg"
+    png_out = CACHE_DIR / f"logo-{key}.png"
+    if svg_out.exists() or png_out.exists():
+        applied = svg_out if svg_out.exists() else png_out
+        log("[engine] 命中缓存: " + applied.name)
+        return str(applied), ("svg" if applied.suffix == ".svg" else "png"), "与之前处理过的图片相同，直接使用缓存"
+
+    img = Image.open(src).convert("RGBA")
+    alphas = img.split()[3].getextrema()
+    note_parts = []
+    if alphas[0] < 10:
+        base = img
+        base_note = "图片已是透明底，直接使用"
+    else:
+        uniform, bg = border_bg_uniform(img)
+        if not uniform:
+            base = img
+            base_note = "背景较复杂（非纯色底），已按原图放置、未去底"
+        else:
+            mt = load_module("make-transparent.py", "la_mt")
+            t0, t1 = 40, 40 + 80
+            base = mt.remove_unmix(img.copy(), bg, t0, t1)
+            base_note = f"已去除纯色底 RGB{bg}"
+    png_out.write_bytes(_png_bytes(base))
+    applied_path, kind = png_out, "png"
+
+    try:
+        if _flat_enough(base):
+            vz = load_module("vectorize-logo.py", "la_vz")
+            dark, light = vz.classify_colors(base)
+            flip = vz.detect_y_flip()
+            mdark, mlight = vz.build_masks(base, dark, light)
+            sdark, wd, hd = vz.smooth_mask(mdark)
+            slight, _, _ = vz.smooth_mask(mlight)
+            p_dark = vz.polys_from_path(vz.trace_mask(sdark), hd, flip, vz.SMOOTH)
+            p_light = vz.polys_from_path(vz.trace_mask(slight), hd, flip, vz.SMOOTH)
+            if len(p_dark) + len(p_light) < 3:
+                raise EngineError("描摹曲线过少")
+            svg = (
+                f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {base.size[0]} {base.size[1]}" '
+                f'width="{base.size[0]}" height="{base.size[1]}">\n'
+                f'  <path fill="{vz.hexcolor(dark)}" fill-rule="evenodd" d="{vz.path_d_from_polys(p_dark)}"/>\n'
+                f'  <path fill="{vz.hexcolor(light)}" fill-rule="evenodd" d="{vz.path_d_from_polys(p_light)}"/>\n'
+                f'</svg>\n'
+            )
+            svg_out.write_text(svg, encoding="utf-8")
+            applied_path, kind = svg_out, "svg"
+            note_parts.append("已矢量化（放大永不模糊）")
+        else:
+            note_parts.append("图形色彩较丰富，保留高清位图")
+    except Exception as e:  # 矢量化失败不阻塞换图
+        note_parts.append(f"矢量化失败已回退位图({e})")
+    note = "；".join([base_note] + note_parts)
+    return str(applied_path), kind, note
+
+
+def _png_bytes(img):
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _flat_enough(img):
+    """实心像素 2-均值覆盖 >= 0.85 视为扁平双色，值得矢量化。"""
+    import numpy as np
+    w, h = img.size
+    if w * h > 6000 * 6000:
+        return False
+    a = np.array(img)
+    solid = a[a[:, :, 3] >= 250]
+    if solid.shape[0] < 400:
+        return False
+    idx = np.linspace(0, solid.shape[0] - 1, min(6000, solid.shape[0])).astype(int)
+    s = solid[idx, :3].astype(float)
+    s_sorted = s[np.argsort(s.sum(axis=1))]
+    c1, c2 = s_sorted[0], s_sorted[-1]
+    for _ in range(8):
+        d1 = ((s - c1) ** 2).sum(axis=1)
+        d2 = ((s - c2) ** 2).sum(axis=1)
+        g1 = s[d1 <= d2]
+        g2 = s[d1 > d2]
+        if len(g1):
+            c1 = g1.mean(axis=0)
+        if len(g2):
+            c2 = g2.mean(axis=0)
+    near = np.minimum(((s - c1) ** 2).sum(axis=1), ((s - c2) ** 2).sum(axis=1)) <= 40 ** 2
+    return near.mean() >= 0.85
+
+
+# ---------- 高层操作 ----------
+
+def op_apply_image(src, opacity=None):
+    applied, kind, note = process_image(src)
+    unlocked = if_locked_temp_unlock()
+    try:
+        widget_config_write("image", applied)
+        if opacity is not None:
+            widget_config_write("opacity", opacity, numeric=True)
+    finally:
+        if unlocked:
+            kiosk_set(True)
+    return {"applied": applied, "kind": kind, "note": note}
+
+
+def op_set_opacity(v):
+    unlocked = if_locked_temp_unlock()
+    try:
+        widget_config_write("opacity", v, numeric=True)
+    finally:
+        if unlocked:
+            kiosk_set(True)
+    return {"opacity": v}
+
+
+def op_reset_image():
+    """恢复部件包自带的默认矢量标志（清空 image 配置）。"""
+    unlocked = if_locked_temp_unlock()
+    try:
+        widget_config_write("image", "")
+    finally:
+        if unlocked:
+            kiosk_set(True)
+    return {"reset": True}
+
+
+def set_edit_mode(on):
+    """DBus 属性直写编辑模式开关（on=True 进编辑模式）。"""
+    p = run([QDBUS, "org.kde.plasmashell", "/PlasmaShell",
+             "org.kde.PlasmaShell.editMode", "true" if on else "false"], timeout=30)
+    if p.returncode != 0:
+        raise EngineError("切换编辑模式失败: " + (p.stderr.strip() or p.stdout.strip()))
+
+
+def op_start_adjust():
+    was_locked = immutable_state()
+    if was_locked:
+        kiosk_set(False)
+    set_edit_mode(True)
+    return {"was_locked": was_locked}
+
+
+def op_lock():
+    try:
+        set_edit_mode(False)
+    except Exception:
+        pass
+    kiosk_set(True)
+    return {"locked": True}
+
+
+def op_status():
+    locked = immutable_state()
+    if locked:
+        # Kiosk 锁定态下 scripting 读写均被拒，降级读配置文件
+        cnt, image = widget_info_from_file()
+        return {"locked": True, "widgets": cnt, "image": image, "from_file": True}
+    cnt = widget_count()
+    image = widget_config_read("image")
+    return {"locked": False, "widgets": cnt, "image": image}
+
+
+def op_install_widget(image=None, screen=0):
+    if not PKG_DST.exists() or PKG_SRC.resolve() != PKG_DST.resolve():
+        shutil.rmtree(PKG_DST, ignore_errors=True)
+        shutil.copytree(PKG_SRC, PKG_DST)
+    run(["/usr/bin/kbuildsycoca6", "--noincremental"], timeout=60)
+    # 部件创建被 Kiosk 锁定拦截，需临时解锁后操作
+    was_locked = immutable_state()
+    if was_locked:
+        kiosk_set(False)  # 内部含重启与验证
+    else:
+        restart_shell()
+    try:
+        if widget_count() == 0:
+            img_js = "null"
+            if image:
+                if any(c in image for c in "\"\\'"):
+                    raise EngineError("图片路径含特殊字符")
+                img_js = '"' + image + '"'
+            js = (
+                "var ds = desktops();"
+                "if (!ds.length) { throw new Error('no desktop'); }"
+                f"var c = ds[Math.min({screen}, ds.length - 1)];"
+                "var w = (typeof c.addWidget === 'function') ? c.addWidget('" + WIDGET_TYPE + "')"
+                " : c.createWidget('" + WIDGET_TYPE + "');"
+                "if (!w) { throw new Error('create failed'); }"
+                "w.currentConfigGroup = ['General'];"
+                f"w.writeConfig('image', {img_js});"
+                "print('created');"
+            )
+            eval_script(js)
+    finally:
+        if was_locked:
+            kiosk_set(True)
+    return {"widgets": widget_count() if not was_locked else widget_info_from_file()[0]}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="LogoAnywhere engine")
+    ap.add_argument("command")
+    ap.add_argument("args", nargs="*")
+    ns = ap.parse_args()
+    try:
+        if ns.command == "process-image":
+            applied, kind, note = process_image(ns.args[0])
+            out(ok=True, applied=applied, kind=kind, note=note)
+        elif ns.command == "apply-image":
+            src = ns.args[0]
+            opacity = float(ns.args[1]) if len(ns.args) > 1 else None
+            d = op_apply_image(src, opacity)
+            out(ok=True, **d)
+        elif ns.command == "set-opacity":
+            out(ok=True, **op_set_opacity(float(ns.args[0])))
+        elif ns.command == "reset-image":
+            out(ok=True, **op_reset_image())
+        elif ns.command == "start-adjust":
+            out(ok=True, **op_start_adjust())
+        elif ns.command == "lock":
+            out(ok=True, **op_lock())
+        elif ns.command == "unlock":
+            kiosk_set(False)
+            out(ok=True, locked=False)
+        elif ns.command == "status":
+            out(ok=True, **op_status())
+        elif ns.command == "install-widget":
+            image = None
+            screen = 0
+            extra = list(ns.args)
+            if "--image" in extra:
+                i = extra.index("--image")
+                image = extra[i + 1]
+                del extra[i:i + 2]
+            if "--screen" in extra:
+                i = extra.index("--screen")
+                screen = int(extra[i + 1])
+                del extra[i:i + 2]
+            out(ok=True, **op_install_widget(image, screen))
+        else:
+            out(ok=False, error="未知命令: " + ns.command)
+            sys.exit(1)
+    except EngineError as e:
+        out(ok=False, error=str(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
