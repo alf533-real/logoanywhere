@@ -25,6 +25,34 @@
 | 开机自启 | 开机自动常驻托盘 |
 | 修复/安装桌面部件 | 换机或误删后一键重建标志部件 |
 
+## 系统要求
+
+**核心前提：本产品是 KDE Plasma 部件管理器，需要 KDE Plasma 6 桌面环境。**
+
+| 发行版 | Plasma 版本 | 适配状态 |
+|---|---|---|
+| KDE neon | 6（最新） | ✅ 完全适配 |
+| Fedora 40+ / Kinoite | 6 | ✅ 适配（Kinoite 需叠层安装 PyQt6） |
+| Arch / Manjaro / EndeavourOS | 6（滚动） | ✅ 完全适配 |
+| openSUSE Tumbleweed | 6 | ✅ 完全适配 |
+| Debian 13 (trixie) | 6.3 | ✅ 完全适配 |
+| Kubuntu 24.10+ / 25.x | 6 | ✅ 完全适配 |
+| Nobara / Bazzite | 6 | ✅ 适配 |
+| Kubuntu 24.04 LTS / Debian 12 | Plasma 5 | ❌ 不支持（部件需要 Plasma 6 API） |
+| GNOME / XFCE 等非 KDE 桌面 | — | ❌ 不适用（产品基于 Plasma 部件系统） |
+| Void / Artix（非 systemd） | 6 可装 | ⚠️ 需自行适配重启逻辑 |
+
+其他维度：
+
+- **架构**：x86_64 / ARM64（依赖均有预编译包）；更小众架构需自行编译
+- **显示协议**：Wayland ✅ / X11 ✅
+- **Python**：3.10+（实测 3.14）
+- **系统组件**：systemd（用户级服务重启）、`qdbus6` / `qdbus-qt6` / `qdbus` 任一
+
+跨发行版细节已内置处理：外部工具按 PATH 多候选自动查找（不同发行版
+二进制命名差异）；缺 PyQt6 或 venv 组件时，`install.sh` 会按你的发行版
+给出对应的安装命令。
+
 ## 安装
 
 ```bash
