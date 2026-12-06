@@ -15,8 +15,23 @@ WANT_VECTORIZE=0
 echo "==> 依赖校验（系统级）"
 fail=0
 command -v python3 >/dev/null || { echo "缺少 python3"; fail=1; }
-command -v qdbus6 >/dev/null || { echo "缺少 qdbus6（KDE Plasma 自带）"; fail=1; }
-python3 -c "import PyQt6" 2>/dev/null || { echo "缺少系统包 python3-pyqt6（sudo apt install python3-pyqt6）"; fail=1; }
+# qdbus 在不同发行版命名不同: qdbus6(Debian/Ubuntu) / qdbus-qt6(Fedora) / qdbus(Arch)
+if ! command -v qdbus6 >/dev/null && ! command -v qdbus-qt6 >/dev/null && ! command -v qdbus >/dev/null; then
+    echo "缺少 qdbus 工具（KDE Plasma 自带；Fedora 包名 qt6-qttools）"; fail=1
+fi
+python3 -c "import PyQt6" 2>/dev/null || {
+    echo "缺少 PyQt6 系统包，按发行版安装:"
+    if command -v apt >/dev/null; then echo "  sudo apt install python3-pyqt6 python3-venv"
+    elif command -v dnf >/dev/null; then echo "  sudo dnf install python3-qt6"
+    elif command -v pacman >/dev/null; then echo "  sudo pacman -S python-pyqt6"
+    elif command -v zypper >/dev/null; then echo "  sudo zypper install python3-Qt6"
+    else echo "  （pip 用户级安装亦可: pip install PyQt6）"; fi
+    fail=1
+}
+# Debian/Ubuntu 将 venv+pip 拆到 python3-venv 包，缺它会导致 .venv 创建失败
+python3 -c "import ensurepip" 2>/dev/null || {
+    echo "缺少 venv/pip 组件（Ubuntu/Debian: sudo apt install python3-venv python3-pip）"; fail=1
+}
 [ "$fail" = "1" ] && exit 1
 echo "    全部就绪"
 
@@ -72,7 +87,7 @@ EOF
 fi
 
 echo "==> 刷新桌面数据库"
-/usr/bin/kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+KBUILD="$(command -v kbuildsycoca6 || command -v kbuildsycoca)"; [ -n "$KBUILD" ] && "$KBUILD" --noincremental >/dev/null 2>&1 || true
 
 echo "==> 引擎自检"
 "$VENV_PY" "$HERE/engine.py" status && echo "安装完成。可从应用菜单启动 LogoAnywhere，或: python3 $HERE/logoanywhere.py"

@@ -38,11 +38,26 @@ PLUGIN_DIR = HOME / ".local" / "share" / "logoanywhere" / "plugins"
 VECTORIZE_PLUGIN = PLUGIN_DIR / "vectorize-logo.py"
 PKG_DST = HOME / ".local" / "share" / "plasma" / "plasmoids" / "org.mzlabs.desktoplogo"
 CACHE_DIR = HOME / ".local" / "share" / "logoanywhere" / "cache"
-QDBUS = "/usr/bin/qdbus6"
 PLASMA_SVC = "plasma-plasmashell.service"
 WIDGET_TYPE = "org.mzlabs.desktoplogo"
 GUARD_KB = 1_500_000
 RESTART_SETTLE = 3.0
+
+
+def _find_tool(*names):
+    """按候选名在 PATH 中查找外部工具（不同发行版二进制命名不同：
+    qdbus6 / qdbus-qt6 / qdbus 等）。"""
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+QDBUS = _find_tool("qdbus6", "qdbus-qt6", "qdbus")
+SYSTEMCTL = _find_tool("systemctl")
+KBUILD_SYCOCA = _find_tool("kbuildsycoca6", "kbuildsycoca")
+PGREP = _find_tool("pgrep")
 
 sys.stderr.write("[engine] python=" + sys.executable + "\n")
 
@@ -111,13 +126,13 @@ def restart_shell():
     if gap < 8:
         time.sleep(8 - gap)
     log("[engine] 重启 plasmashell…")
-    run(["/usr/bin/systemctl", "--user", "restart", PLASMA_SVC], timeout=60)
+    run([SYSTEMCTL, "--user", "restart", PLASMA_SVC], timeout=60)
     try:
         wait_shell(timeout=15)
     except EngineError:
         log("[engine] 疑似触发 systemd 启动频率限制，reset-failed 后重新拉起…")
-        run(["/usr/bin/systemctl", "--user", "reset-failed", PLASMA_SVC], timeout=20)
-        run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+        run([SYSTEMCTL, "--user", "reset-failed", PLASMA_SVC], timeout=20)
+        run([SYSTEMCTL, "--user", "start", PLASMA_SVC], timeout=60)
         wait_shell(timeout=60)
     _last_restart_ts = time.time()
 
@@ -420,10 +435,10 @@ def _flat_enough(img):
 
 def shell_down():
     """停止 plasmashell（桌面与面板消失，已开窗口不受影响）。"""
-    run(["/usr/bin/systemctl", "--user", "stop", PLASMA_SVC], timeout=60)
+    run([SYSTEMCTL, "--user", "stop", PLASMA_SVC], timeout=60)
     deadline = time.time() + 15
     while time.time() < deadline:
-        if run(["/usr/bin/pgrep", "-x", "plasmashell"], timeout=10).returncode != 0:
+        if run([PGREP, "-x", "plasmashell"], timeout=10).returncode != 0:
             return
         time.sleep(0.3)
     raise EngineError("plasmashell 15 秒内未能停止")
@@ -435,13 +450,13 @@ def shell_up():
     gap = time.time() - _last_restart_ts
     if gap < 8:
         time.sleep(8 - gap)
-    run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+    run([SYSTEMCTL, "--user", "start", PLASMA_SVC], timeout=60)
     try:
         wait_shell(timeout=15)
     except EngineError:
         log("[engine] 疑似触发 systemd 启动频率限制，reset-failed 后重新拉起…")
-        run(["/usr/bin/systemctl", "--user", "reset-failed", PLASMA_SVC], timeout=20)
-        run(["/usr/bin/systemctl", "--user", "start", PLASMA_SVC], timeout=60)
+        run([SYSTEMCTL, "--user", "reset-failed", PLASMA_SVC], timeout=20)
+        run([SYSTEMCTL, "--user", "start", PLASMA_SVC], timeout=60)
         wait_shell(timeout=60)
     _last_restart_ts = time.time()
 
@@ -643,7 +658,7 @@ def op_install_widget(image=None, screen=0):
     shutil.copytree(PLASMOID_SRC, PKG_DST)
     # 包内容可能变化，清 QML 磁盘缓存避免加载旧编译件（历史踩坑）
     shutil.rmtree(HOME / ".cache" / "plasmashell" / "qmlcache", ignore_errors=True)
-    run(["/usr/bin/kbuildsycoca6", "--noincremental"], timeout=60)
+    run([KBUILD_SYCOCA, "--noincremental"], timeout=60)
     # 部件创建被 Kiosk 锁定拦截，需临时解锁后操作
     was_locked = immutable_state()
     if was_locked:
