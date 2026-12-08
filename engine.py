@@ -24,7 +24,6 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import math
 import shutil
 import subprocess
 import sys
@@ -468,12 +467,11 @@ def _online_screens():
     Plasma 屏幕编号 0..n-1（priority 1 的主屏 = Plasma 屏 0，与本文件
     install-widget 对 desktops() 的 0..n-1 假设一致）。
 
-    返回 [{name, scale, logical:(w,h), logicals: [(w,h),...]}]，逻辑分辨率
-    = 物理分辨率 / 缩放（ItemGeometries-宽x高 键与坐标即该单位）。
-    logicals 含 round 与 ceil 两种取整候选——KScreen 文本输出用 ceil
-    （如 2619x1637），Qt/Plasma 侧可能 round（2618x1636），几何键必须
-    与 Plasma 自算值一致才会被读取。kscreen-doctor 缺失或解析失败
-    返回 None，调用方跳过屏幕感知、保持旧行为。
+    返回 [{name, scale, logical:(w,h)}]，逻辑分辨率 = 物理分辨率 / 缩放
+    （ItemGeometries-宽x高 键与坐标即该单位）。取整用 round——实测
+    Plasma 只读 round 键行（scale 1.1 时回写吸附坐标的是 2618x1636 行，
+    ceil 的 2619x1637 行被无视），KScreen 文本输出的 ceil 值不作数。
+    kscreen-doctor 缺失或解析失败返回 None，调用方跳过屏幕感知、保持旧行为。
     """
     if not KSCREEN_DOCTOR:
         return None
@@ -495,22 +493,17 @@ def _online_screens():
             if o.get("rotation") in (90, 270):
                 w, h = h, w
             scale = o.get("scale") or 1
-            lw, lh = round(w / scale), round(h / scale)
-            cand = [(lw, lh)]
-            ceil_lw, ceil_lh = math.ceil(w / scale), math.ceil(h / scale)
-            if (ceil_lw, ceil_lh) != (lw, lh):
-                cand.append((ceil_lw, ceil_lh))
             screens.append({"name": o.get("name", ""), "scale": scale,
-                            "logical": (lw, lh), "logicals": cand})
+                            "logical": (round(w / scale), round(h / scale))})
         return screens or None
     except Exception as e:
         log(f"[engine] 在线屏幕检测失败，跳过屏幕感知: {e}")
         return None
 
 
-def _relocate_applets(lines, src_cont, dst_cont, applet_ids, logicals):
+def _relocate_applets(lines, src_cont, dst_cont, applet_ids, logical):
     """把 src_cont 容器下的指定 applet 整体迁到 dst_cont，并按当前逻辑
-    分辨率候选在 dst 的 ItemGeometries 行插入居中段。返回 (w, h) 部件尺寸。
+    分辨率在 dst 的几何行插入居中段。返回 (w, h) 部件尺寸。
 
     场景：外接屏拔出后，部件所在桌面容器绑定的屏幕已不存在，Plasma
     不再渲染该容器，部件从此“隐身”——唯一出路是把部件段整体搬到
@@ -547,15 +540,15 @@ def _relocate_applets(lines, src_cont, dst_cont, applet_ids, logicals):
                 keep.append(t)
         lines[i] = key + "=" + (";".join(keep) + ";" if keep else "")
 
-    # c) 在 dst 容器的几何行插入居中段（候选键行与 Horizontal 行都写，
-    #    Plasma 只读取与其自算逻辑分辨率一致的那行；缺行则在容器头后创建）
+    # c) 只往 dst 的当前分辨率键行（round）与 Horizontal 行插入居中段；
+    #    多写其他候选键行会留下尺寸过时的幽灵段，毒化后续居中计算
+    #    （2026-12-08 右下角事故）。缺行则在容器头后创建。
     w, h = size or (384.0, 384.0)
-    lw, lh = logicals[0]
+    lw, lh = logical
     segs = "".join(
         f"Applet-{aid}:{(lw - w) / 2:.2f},{(lh - h) / 2:.2f},{w:.0f},{h:.0f},0;"
         for aid in sorted(applet_ids))
-    want = {f"ItemGeometries-{cw}x{ch}" for cw, ch in logicals}
-    want.add("ItemGeometriesHorizontal")
+    want = {f"ItemGeometries-{lw}x{lh}", "ItemGeometriesHorizontal"}
     in_dst = False
     for i, line in enumerate(lines):
         s = line.strip()
@@ -653,7 +646,7 @@ def op_center_logo(mode):
                     "（可尝试托盘菜单「修复桌面部件」）")
             for src in dead:
                 size = _relocate_applets(
-                    lines, src, dst, logo_applets[src], screens[0]["logicals"])
+                    lines, src, dst, logo_applets[src], screens[0]["logical"])
                 logo_applets[dst] = logo_applets.pop(src) | logo_applets.get(dst, set())
                 log(f"[engine] 容器 {src} 绑定的屏幕已断开，部件"
                     f"({size[0]:.0f}x{size[1]:.0f})已迁回 {dst}（主屏逻辑分辨率 "
@@ -696,15 +689,39 @@ def op_center_logo(mode):
     if not results:
         raise EngineError("未找到标志部件的几何记录")
 
-    # 3. 从带分辨率键的行计算每个部件的居中坐标
-    res_rows = [r for r in results if r[2] is not None]
-    if not res_rows:
-        raise EngineError("无法从配置确定屏幕分辨率（缺 ItemGeometries-宽x高 键）")
+    # 3. 确定基准行并计算居中坐标。Plasma 只读与自算逻辑分辨率（round
+    #    取整）一致的键行；其余分辨率键行是各分辨率独立的布局记忆，
+    #    绝不能参与计算——否则旧尺寸会把坐标算歪（部件实际 1472x1024、
+    #    基准按 384x384 算时左上角落在屏幕中心，视觉上整个偏右下，
+    #    2026-12-08 事故）。部件尺寸一律取基准行自己的值。
+    cur_key = lw = lh = None
+    if screens:
+        lw, lh = screens[0]["logical"]
+        cur_key = f"ItemGeometries-{lw}x{lh}"
     new_coords = {}  # (cont, applet_id) -> (nx, ny)
-    for idx, key, m, ours, segs, cont in res_rows:
-        sw, sh = m
-        for i in ours:
-            parts = segs[i].split(":")
+    base_keys = set()
+    for cont in logo_applets:
+        rows_c = [r for r in results if r[5] == cont and r[3]]
+        keyed_c = [r for r in rows_c if r[2] is not None]
+        horiz_c = [r for r in rows_c if r[2] is None]
+        base = None
+        if cur_key:
+            base = next((r for r in keyed_c if r[1] == cur_key), None)
+        if base is None and keyed_c:
+            base = keyed_c[0]
+        if base is None:
+            base = horiz_c[0] if horiz_c else None
+        if base is None:
+            raise EngineError("未找到标志部件的几何记录")
+        base_keys.add(base[1])
+        if screens:
+            sw, sh = lw, lh
+        elif base[2] is not None:
+            sw, sh = base[2]
+        else:
+            raise EngineError("无法从配置确定屏幕分辨率（缺 ItemGeometries-宽x高 键）")
+        for i in base[3]:
+            parts = base[4][i].split(":")
             coords = parts[1].split(",")
             if len(coords) < 4:
                 continue
@@ -714,21 +731,25 @@ def op_center_logo(mode):
                 x = (sw - w) / 2
             if mode in ("both", "v"):
                 y = (sh - h) / 2
-            new_coords[(cont, aid)] = (x, y, w, h)
+            new_coords[(cont, aid)] = (x, y)
             log(f"[engine] 居中: 屏幕 {sw}x{sh} -> x={x:.0f} y={y:.0f} (w={w:.0f} h={h:.0f})")
     if not new_coords:
         raise EngineError("未能计算居中坐标")
 
-    # 4. 把新坐标写回所有几何行（分辨率行与 Horizontal 行都要同步）
+    # 4. 坐标只写基准分辨率键行与 Horizontal 行（两行的 w/h 各自保留，
+    #    其余分辨率键行不动）
+    targets = {"ItemGeometriesHorizontal"} | base_keys
     changed = 0
     for idx, key, m, ours, segs, cont in results:
+        if key not in targets:
+            continue
         new_segs = list(segs)
         touched = False
         for i, t in enumerate(segs):
             parts = t.split(":")
             aid = parts[0].replace("Applet-", "")
             if (cont, aid) in new_coords:
-                nx, ny, w, h = new_coords[(cont, aid)]
+                nx, ny = new_coords[(cont, aid)]
                 coords = parts[1].split(",")
                 if len(coords) >= 4:
                     coords[0], coords[1] = f"{nx:.2f}", f"{ny:.2f}"
