@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,7 @@ QDBUS = _find_tool("qdbus6", "qdbus-qt6", "qdbus")
 SYSTEMCTL = _find_tool("systemctl")
 KBUILD_SYCOCA = _find_tool("kbuildsycoca6", "kbuildsycoca")
 PGREP = _find_tool("pgrep")
+KSCREEN_DOCTOR = _find_tool("kscreen-doctor")
 
 sys.stderr.write("[engine] python=" + sys.executable + "\n")
 
@@ -461,12 +463,135 @@ def shell_up():
     _last_restart_ts = time.time()
 
 
+def _online_screens():
+    """在线输出屏（connected+enabled），按 priority 升序排列，近似对应
+    Plasma 屏幕编号 0..n-1（priority 1 的主屏 = Plasma 屏 0，与本文件
+    install-widget 对 desktops() 的 0..n-1 假设一致）。
+
+    返回 [{name, scale, logical:(w,h), logicals: [(w,h),...]}]，逻辑分辨率
+    = 物理分辨率 / 缩放（ItemGeometries-宽x高 键与坐标即该单位）。
+    logicals 含 round 与 ceil 两种取整候选——KScreen 文本输出用 ceil
+    （如 2619x1637），Qt/Plasma 侧可能 round（2618x1636），几何键必须
+    与 Plasma 自算值一致才会被读取。kscreen-doctor 缺失或解析失败
+    返回 None，调用方跳过屏幕感知、保持旧行为。
+    """
+    if not KSCREEN_DOCTOR:
+        return None
+    p = run([KSCREEN_DOCTOR, "--outputs", "--json"], timeout=30)
+    if p.returncode != 0:
+        return None
+    try:
+        # JSON 文档后面还跟着一段人类可读输出，只解码第一个 JSON 值
+        d, _ = json.JSONDecoder().raw_decode(p.stdout)
+        outs = [o for o in d["outputs"] if o.get("connected") and o.get("enabled")]
+        outs.sort(key=lambda o: o.get("priority", 99))
+        screens = []
+        for o in outs:
+            m = next((x for x in o.get("modes", [])
+                      if x["id"] == o.get("currentModeId")), None)
+            if not m:
+                return None
+            w, h = m["size"]["width"], m["size"]["height"]
+            if o.get("rotation") in (90, 270):
+                w, h = h, w
+            scale = o.get("scale") or 1
+            lw, lh = round(w / scale), round(h / scale)
+            cand = [(lw, lh)]
+            ceil_lw, ceil_lh = math.ceil(w / scale), math.ceil(h / scale)
+            if (ceil_lw, ceil_lh) != (lw, lh):
+                cand.append((ceil_lw, ceil_lh))
+            screens.append({"name": o.get("name", ""), "scale": scale,
+                            "logical": (lw, lh), "logicals": cand})
+        return screens or None
+    except Exception as e:
+        log(f"[engine] 在线屏幕检测失败，跳过屏幕感知: {e}")
+        return None
+
+
+def _relocate_applets(lines, src_cont, dst_cont, applet_ids, logicals):
+    """把 src_cont 容器下的指定 applet 整体迁到 dst_cont，并按当前逻辑
+    分辨率候选在 dst 的 ItemGeometries 行插入居中段。返回 (w, h) 部件尺寸。
+
+    场景：外接屏拔出后，部件所在桌面容器绑定的屏幕已不存在，Plasma
+    不再渲染该容器，部件从此“隐身”——唯一出路是把部件段整体搬到
+    仍在渲染的容器里。
+    """
+    applet_ids = set(applet_ids)
+    prefix = f"[{src_cont}][Applets]"
+
+    # a) 部件配置段头改名（[Configuration] 等子段整体随迁）
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]") and s.startswith(prefix + "["):
+            lines[i] = line.replace(prefix + "[", f"[{dst_cont}][Applets][", 1)
+
+    # b) 从 src 几何行摘除旧段，顺带记下部件尺寸
+    size = None
+    cur_header = ""
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_header = s[1:-1]
+            continue
+        if cur_header != src_cont or not (s.startswith("ItemGeometries") and "=" in s):
+            continue
+        key, _, body = s.partition("=")
+        keep = []
+        for t in (t for t in body.split(";") if t):
+            name, _, coord = t.partition(":")
+            if name.replace("Applet-", "") in applet_ids:
+                c = coord.split(",")
+                if size is None and len(c) >= 4:
+                    size = (float(c[2]), float(c[3]))
+            else:
+                keep.append(t)
+        lines[i] = key + "=" + (";".join(keep) + ";" if keep else "")
+
+    # c) 在 dst 容器的几何行插入居中段（候选键行与 Horizontal 行都写，
+    #    Plasma 只读取与其自算逻辑分辨率一致的那行；缺行则在容器头后创建）
+    w, h = size or (384.0, 384.0)
+    lw, lh = logicals[0]
+    segs = "".join(
+        f"Applet-{aid}:{(lw - w) / 2:.2f},{(lh - h) / 2:.2f},{w:.0f},{h:.0f},0;"
+        for aid in sorted(applet_ids))
+    want = {f"ItemGeometries-{cw}x{ch}" for cw, ch in logicals}
+    want.add("ItemGeometriesHorizontal")
+    in_dst = False
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_dst = s[1:-1] == dst_cont
+            continue
+        if not in_dst or "=" not in s:
+            continue
+        key = s.split("=", 1)[0].strip()
+        if key in want:
+            body = s.split("=", 1)[1]
+            has_ours = any(
+                t.partition(":")[0].replace("Applet-", "") in applet_ids
+                for t in body.split(";") if t)
+            if not has_ours:
+                lines[i] = s + segs
+            want.discard(key)
+    if want:
+        try:
+            idx = lines.index(f"[{dst_cont}]") + 1
+        except ValueError:
+            idx = len(lines)
+        lines[idx:idx] = [k + "=" + segs for k in sorted(want)]
+    return w, h
+
+
 def op_center_logo(mode):
     """把标志部件在所在屏幕上居中。mode: h=水平 / v=垂直 / both=正中。
 
     直接改 appletsrc 的 ItemGeometries（shell 停止期间写入，启动时生效），
     不走部件 scripting，因此**无需解除 Kiosk 锁定、无需编辑模式**，
     只需一次 shell 停启（桌面黑数秒）。
+
+    屏幕感知：部件所在桌面容器若绑定的是已断开的屏幕（外接屏拔出后
+    Plasma 不再渲染该容器），先整体迁回主屏容器再居中——否则坐标
+    写进黑洞，操作“成功”桌面上却看不到标志。
     """
     if mode not in ("h", "v", "both"):
         raise EngineError("mode 必须是 h/v/both")
@@ -491,6 +616,49 @@ def op_center_logo(mode):
                 logo_applets.setdefault(cont, set()).add(aid)
     if not logo_applets:
         raise EngineError("没有找到标志部件")
+
+    # 1.5 屏幕感知：绑定已断开屏幕的容器 → 整体迁回主屏容器
+    relocated = False
+    screens = _online_screens()
+    if screens:
+        cont_meta = {}  # "Containments][2" -> {"formfactor": "0", "lastScreen": "1"}
+        cur_header = ""
+        for line in lines:
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                cur_header = s[1:-1]
+                continue
+            if cur_header.startswith("Containments]") and cur_header.count("][") == 1:
+                k, _, v = s.partition("=")
+                if k in ("formfactor", "lastScreen"):
+                    cont_meta.setdefault(cur_header, {})[k] = v.strip()
+
+        def _on_screen(cont):
+            m = cont_meta.get(cont, {})
+            try:
+                ls = int(m.get("lastScreen", "-1"))
+            except ValueError:
+                ls = -1
+            return m.get("formfactor") == "0" and 0 <= ls < len(screens)
+
+        dead = [c for c in logo_applets if not _on_screen(c)]
+        if dead:
+            dst = next((hdr for hdr, m in sorted(cont_meta.items())
+                        if m.get("formfactor") == "0"
+                        and m.get("lastScreen", "").strip() == "0"
+                        and hdr not in dead), None)
+            if dst is None:
+                raise EngineError(
+                    "标志部件所在屏幕已断开，且未找到主屏桌面容器"
+                    "（可尝试托盘菜单「修复桌面部件」）")
+            for src in dead:
+                size = _relocate_applets(
+                    lines, src, dst, logo_applets[src], screens[0]["logicals"])
+                logo_applets[dst] = logo_applets.pop(src) | logo_applets.get(dst, set())
+                log(f"[engine] 容器 {src} 绑定的屏幕已断开，部件"
+                    f"({size[0]:.0f}x{size[1]:.0f})已迁回 {dst}（主屏逻辑分辨率 "
+                    f"{screens[0]['logical'][0]}x{screens[0]['logical'][1]}）")
+            relocated = True
 
     # 2. 找到容器内含我们部件的几何行并解析
     results = []  # (行号, 键名, 屏宽, 屏高, [segment索引], segments)
@@ -577,8 +745,11 @@ def op_center_logo(mode):
         cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
     finally:
         shell_up()
-    return {"mode": mode, "changed": changed, "locked": immutable_state(),
-            "locked_before": locked_before}
+    res = {"mode": mode, "changed": changed, "locked": immutable_state(),
+           "locked_before": locked_before}
+    if relocated:
+        res["note"] = "标志原在已断开的屏幕桌面上，已移回主屏并居中"
+    return res
 
 
 # ---------- 高层操作 ----------
